@@ -20,15 +20,30 @@ try {
     RedirectStandardError = Join-Path $out 'error.txt'
   }
   if ($Baseline) { $options.ArgumentList = 'baseline' }
-  $process = Start-Process @options
-  $null = $process.Handle
-  if (-not $process.WaitForExit(10000)) {
-    $process.Kill()
-    $process.WaitForExit()
-    throw 'Tray menu tracking did not return'
+  # A background build has no notification-area click to grant foreground
+  # activation. On an interactive workstation, the Windows SDK debugger can
+  # supply this precondition without injecting input or changing system policy.
+  $debugTest = $env:WEBDESK_TRAY_TEST_CDB -eq '1'
+  if ($debugTest) {
+    $options.FilePath = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Debuggers\x64\cdb.exe'
+    $options.ArgumentList = @('-y', '.', '-g', '-G', '.\tray-menu-test.exe')
+    if ($Baseline) { $options.ArgumentList += 'baseline' }
   }
-  Get-Content -LiteralPath (Join-Path $out 'result.txt')
-  Get-Content -LiteralPath (Join-Path $out 'error.txt')
-  if ($process.ExitCode -ne 0) { throw "Tray regression failed: $($process.ExitCode)" }
-  $process.Dispose()
+  $process = Start-Process @options
+  try {
+    $null = $process.Handle
+    if (-not $process.WaitForExit(10000)) {
+      $process.Kill()
+      $process.WaitForExit()
+      throw 'Tray menu tracking did not return'
+    }
+    $result = Get-Content -LiteralPath $options.RedirectStandardOutput
+    $result | Where-Object { $_ -match '^(iteration=|Baseline bug|Tray menu)' }
+    Get-Content -LiteralPath $options.RedirectStandardError
+    # A debugger's exit code alone does not establish that the test passed.
+    $expected = if ($Baseline) { 'Baseline bug reproduced' } else { 'Tray menu regression passed' }
+    if ($process.ExitCode -ne 0 -or $result -notcontains $expected) {
+      throw "Tray regression failed (exit $($process.ExitCode)). See $out\result.txt"
+    }
+  } finally { $process.Dispose() }
 } finally { Pop-Location }

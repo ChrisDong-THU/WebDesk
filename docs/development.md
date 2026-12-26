@@ -171,6 +171,8 @@ try {
 
 ### 发布验收
 
+从后台终端运行托盘菜单测试时，Windows 有时会拒绝测试窗口的前台激活请求，此时测试在显示菜单前以代码 3 退出。安装了 Windows SDK 调试工具的开发机可在当前 PowerShell 进程中临时设置 `$env:WEBDESK_TRAY_TEST_CDB = '1'`。该选项仅用 CDB 启动托盘测试程序，保留全部断言。运行 `.\scripts\test-tray.ps1 -Baseline` 可复现旧实现超时，正常版本应通过四轮菜单检查。测试完成后用 `Remove-Item Env:WEBDESK_TRAY_TEST_CDB` 取消设置。参见 [Windows 前台激活条件](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow)。
+
 使用两台设备验证以下流程，并记录环境、结果和异常：
 
 - 安装、升级、卸载；开启、停止和重新连接远程会话。
