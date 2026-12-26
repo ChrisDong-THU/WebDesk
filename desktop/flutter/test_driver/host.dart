@@ -3,11 +3,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:webdesk/session/host_controller.dart';
 import 'package:webdesk/native/desktop_bridge.dart';
 import 'package:webdesk/native/secure_capture.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:window_manager/window_manager.dart';
+import 'local_host.dart';
 
 class TestWindowListener with WindowListener {
   @override
@@ -42,7 +42,7 @@ Future<void> run(List<String> args) async {
     ),
   );
   final client = HttpClient(),
-      host = HostController(diagnostic: (message) => stdout.writeln(message));
+      host = localHost(diagnostic: (message) => stdout.writeln(message));
   final bridge = DesktopBridge(
     (error) => stdout.writeln('bridge probe: $error'),
     diagnostic: stdout.writeln,
@@ -161,7 +161,7 @@ Future<void> run(List<String> args) async {
   }
 
   var published = false, reporting = false;
-  host.addListener(() {
+  host.onChanged = () {
     if (reporting) return;
     reporting = true;
     unawaited(() async {
@@ -182,7 +182,7 @@ Future<void> run(List<String> args) async {
         reporting = false;
       }
     }());
-  });
+  };
   await host.enable(args[0], persist: false);
   Timer(const Duration(minutes: 4), () async {
     await host.disable();

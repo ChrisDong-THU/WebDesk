@@ -9,6 +9,7 @@ import 'package:webdesk/session/host_controller.dart';
 import 'package:webdesk/protocol/quality.dart';
 import 'package:webdesk/protocol/version.dart';
 import 'package:webdesk/session/host_preferences.dart';
+import '../test_driver/local_host.dart';
 
 Future<void> waitUntil(bool Function() condition) async {
   final deadline = DateTime.now().add(const Duration(seconds: 10));
@@ -70,7 +71,7 @@ void main() {
       await waitUntil(() => observer.connected);
 
       HostController createHost() {
-        final host = HostController(
+        final host = localHost(
           preferences: HostPreferences(file: preferences),
           ensureDesktop: () async {},
         );

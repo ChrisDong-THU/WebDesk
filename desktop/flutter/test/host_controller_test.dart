@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webdesk/session/host_controller.dart';
 import 'package:webdesk/session/host_preferences.dart';
+import '../test_driver/local_host.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -27,13 +28,35 @@ void main() {
   });
 
   HostController createHost() {
-    final host = HostController(
+    final host = localHost(
       preferences: HostPreferences(file: preferencesFile),
       ensureDesktop: () async {},
     );
     addTearDown(host.dispose);
     return host;
   }
+
+  test('power events cannot enable a stopped host', () async {
+    final host = createHost();
+    await host.suspend();
+    host.resume();
+    host.resume();
+    expect(host.phase, HostPhase.disabled);
+    expect(host.device, isEmpty);
+    expect(await preferencesFile.exists(), isFalse);
+  });
+
+  test('stopping while suspended prevents registration on resume', () async {
+    final host = createHost();
+    await host.suspend();
+    await host.enable('http://127.0.0.1:1', persist: false);
+    expect(host.enabled, isTrue);
+    await host.disable();
+    host.resume();
+    expect(host.phase, HostPhase.disabled);
+    expect(host.busy, isFalse);
+    expect(host.error, isEmpty);
+  });
 
   test('credentials survive stop, restart, and server changes', () async {
     final first = createHost();
@@ -151,7 +174,7 @@ void main() {
       final reply = Completer<void>();
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
           .setMockMethodCallHandler(channel, (_) => reply.future);
-      final host = HostController();
+      final host = localHost();
       final shutdown = host.disable();
       host.dispose();
       reply.complete();
@@ -206,7 +229,7 @@ void main() {
   test(
     'invalid server URL fails before native startup and allows retry',
     () async {
-      final host = HostController();
+      final host = localHost();
       addTearDown(host.dispose);
       await host.enable('file:///windows', persist: false);
       expect(host.enabled, isFalse);

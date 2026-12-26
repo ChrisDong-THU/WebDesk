@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -5,6 +6,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:webdesk/native/startup.dart';
 import 'package:webdesk/ui/host_view.dart';
 
 void main() {
@@ -40,6 +42,7 @@ void main() {
     VoidCallback? toggle,
     Future<void> Function()? copy,
     VoidCallback? regenerate,
+    StartupAction? startup,
     TextEditingController? address,
   }) async {
     tester.view.devicePixelRatio = 1;
@@ -53,9 +56,10 @@ void main() {
       MaterialApp(
         debugShowCheckedModeBanner: false,
         theme: hostTheme(),
-        home: RepaintBoundary(
-          key: captureKey,
-          child: HostView(
+        builder: (context, child) =>
+            RepaintBoundary(key: captureKey, child: child),
+        home: Builder(
+          builder: (context) => HostView(
             address: controller,
             enabled: enabled,
             busy: busy,
@@ -67,6 +71,10 @@ void main() {
             onToggle: toggle ?? () {},
             onCopy: copy ?? () async {},
             onRegenerate: regenerate ?? () {},
+            onSettings: () => showHostSettings(
+              context,
+              startup ?? (request) async => request ?? StartupMode.off,
+            ),
           ),
         ),
       ),
@@ -108,6 +116,245 @@ void main() {
     expect(toggles, 1);
     expect(tester.getSize(find.byKey(const ValueKey('host-card'))).width, 380);
   });
+
+  testWidgets('startup row and switch share one mouse target', (tester) async {
+    final requests = <StartupMode?>[];
+    await show(
+      tester,
+      startup: (request) async {
+        requests.add(request);
+        return request ?? StartupMode.off;
+      },
+    );
+    await tester.tap(find.byTooltip('设置'));
+    await tester.pumpAndSettle();
+    final strategy = FocusManager.instance.highlightStrategy;
+    FocusManager.instance.highlightStrategy =
+        FocusHighlightStrategy.alwaysTraditional;
+    addTearDown(() => FocusManager.instance.highlightStrategy = strategy);
+    final mouse = await tester.createGesture(kind: ui.PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+
+    Future<void> hover(Finder target, String name) async {
+      await mouse.moveTo(tester.getCenter(target));
+      await tester.pumpAndSettle();
+      await screenshot(tester, name);
+    }
+
+    final screen = find.byKey(captureKey);
+    ui.Image frame() {
+      final image = tester
+          .renderObject<RenderRepaintBoundary>(screen)
+          .toImageSync();
+      addTearDown(image.dispose);
+      return image;
+    }
+
+    final toggle = find.byType(Switch).first;
+    final rest = frame();
+    await screenshot(tester, 'settings-rest');
+    await hover(find.byType(Switch).last, 'settings-disabled-hover');
+    await expectLater(screen, matchesReferenceImage(rest));
+    await hover(find.text('开机自启动'), 'settings-label');
+    final off = frame();
+    await hover(toggle, 'settings-hover');
+    await expectLater(screen, matchesReferenceImage(off));
+    final center = tester.getCenter(toggle);
+    await mouse.down(center);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+    await tester.pumpAndSettle();
+    await screenshot(tester, 'settings-press');
+    await mouse.up();
+    await tester.pumpAndSettle();
+    await screenshot(tester, 'settings-on-hover');
+    final on = frame();
+    await hover(find.text('开机自启动'), 'settings-on-label');
+    await expectLater(screen, matchesReferenceImage(on));
+    expect(requests, [null, StartupMode.tray]);
+
+    await tester.drag(toggle, const Offset(-40, 0));
+    await tester.pumpAndSettle();
+    expect(requests, [null, StartupMode.tray, StartupMode.off]);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('each setting has one tab stop and a stable switch label', (
+    tester,
+  ) async {
+    final pending = Completer<StartupMode>();
+    final requests = <StartupMode?>[];
+    await show(
+      tester,
+      startup: (request) async {
+        requests.add(request);
+        if (request == StartupMode.tray) return pending.future;
+        return request ?? StartupMode.off;
+      },
+    );
+    await tester.tap(find.byTooltip('设置'));
+    await tester.pumpAndSettle();
+    final startup = find.text('开机自启动');
+    final tray = find.text('自启动时收起到托盘');
+    expect(
+      tester.getSemantics(tray),
+      isSemantics(label: '自启动时收起到托盘', isEnabled: false, hasTapAction: false),
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab); // Close
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab); // Startup
+    await tester.pumpAndSettle();
+    expect(
+      tester.getSemantics(startup),
+      isSemantics(
+        label: '开机自启动',
+        isFocused: true,
+        isToggled: false,
+        hasTapAction: true,
+      ),
+    );
+    await screenshot(tester, 'settings-focus');
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.space);
+    await tester.pump();
+    expect(requests, [null, StartupMode.tray]);
+    pending.complete(StartupMode.tray);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getSemantics(startup),
+      isSemantics(label: '开机自启动', isFocused: true, isToggled: true),
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getSemantics(tray),
+      isSemantics(label: '自启动时收起到托盘', isFocused: true, isToggled: true),
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(requests, [null, StartupMode.tray, StartupMode.window]);
+    expect(tester.getSemantics(tray), isSemantics(isToggled: false));
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('settings read Windows state and update only the startup mode', (
+    tester,
+  ) async {
+    var mode = StartupMode.off;
+    final requests = <StartupMode?>[];
+    await show(
+      tester,
+      enabled: true,
+      connected: true,
+      toggle: () => fail('remote toggled'),
+      startup: (request) async {
+        requests.add(request);
+        return mode = request ?? mode;
+      },
+    );
+    expect(requests, isEmpty);
+    await tester.tap(find.byTooltip('设置'));
+    await tester.pumpAndSettle();
+    expect(requests, [null]);
+    final labels = find.descendant(
+      of: find.byType(Dialog),
+      matching: find.byType(Text),
+    );
+    expect(tester.widgetList<Text>(labels).map((text) => text.data), [
+      '设置',
+      '开机自启动',
+      '自启动时收起到托盘',
+    ]);
+    expect(tester.widget<Switch>(find.byType(Switch).last).onChanged, isNull);
+    await screenshot(tester, 'settings-off');
+    await tester.tap(find.text('开机自启动'));
+    await tester.pumpAndSettle();
+    expect(mode, StartupMode.tray);
+    await tester.tap(find.text('自启动时收起到托盘'));
+    await tester.pumpAndSettle();
+    expect(mode, StartupMode.window);
+    await tester.tap(find.text('自启动时收起到托盘'));
+    await tester.pumpAndSettle();
+    expect(mode, StartupMode.tray);
+    await screenshot(tester, 'settings-tray');
+    await tester.tap(find.byTooltip('关闭设置'));
+    await tester.pumpAndSettle();
+    expect(find.text('已连接'), findsOneWidget);
+    await tester.tap(find.byTooltip('设置'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<Switch>(find.byType(Switch).last).value, isTrue);
+    await tester.tap(find.text('开机自启动'));
+    await tester.pumpAndSettle();
+    expect(mode, StartupMode.off);
+    expect(requests, [
+      null,
+      StartupMode.tray,
+      StartupMode.window,
+      StartupMode.tray,
+      null,
+      StartupMode.off,
+    ]);
+    expect(tester.widget<Switch>(find.byType(Switch).last).value, isFalse);
+  });
+
+  testWidgets(
+    'settings ignore repeat clicks and re-query after failed writes',
+    (tester) async {
+      final pending = Completer<StartupMode>();
+      var writes = 0, reads = 0;
+      await show(
+        tester,
+        size: const Size(600, 460),
+        startup: (request) async {
+          if (request == null) {
+            reads++;
+            return StartupMode.off;
+          }
+          writes++;
+          return pending.future;
+        },
+      );
+      await tester.tap(find.byTooltip('设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('开机自启动'));
+      await tester.pump();
+      await tester.tap(find.text('开机自启动'));
+      await tester.pump();
+      expect(writes, 1);
+      expect(tester.widget<Switch>(find.byType(Switch).first).value, isFalse);
+      pending.completeError(const StartupError('未能更新启动项'));
+      await tester.pumpAndSettle();
+      expect(find.text('未能更新启动项'), findsOneWidget);
+      await screenshot(tester, 'settings-failed');
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(reads, 2);
+      expect(find.text('重试'), findsNothing);
+      expect(tester.widget<Switch>(find.byType(Switch).first).value, isFalse);
+    },
+  );
+
+  testWidgets(
+    'settings recover from unavailable scheduler without assuming off',
+    (tester) async {
+      var retry = false;
+      await show(
+        tester,
+        startup: (request) async {
+          expect(request, isNull);
+          if (!retry) throw const StartupError('无法读取启动项');
+          return StartupMode.window;
+        },
+      );
+      await tester.tap(find.byTooltip('设置'));
+      await tester.pumpAndSettle();
+      expect(find.byType(Switch), findsNothing);
+      retry = true;
+      await tester.tap(find.text('重试'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<Switch>(find.byType(Switch).first).value, isTrue);
+      expect(tester.widget<Switch>(find.byType(Switch).last).value, isFalse);
+    },
+  );
 
   testWidgets(
     'browser status reflects media connection, not just host enablement',

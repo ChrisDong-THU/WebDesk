@@ -2,9 +2,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
-import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
-
 class HostCredentials {
   const HostCredentials(this.device, this.password);
   final String device, password;
@@ -26,8 +23,8 @@ class HostCredentials {
 /// Keep credentials alongside the server setting in Windows application data.
 /// A failed read/write must not silently replace an existing device identity.
 class HostPreferences {
-  HostPreferences({File? file}) : _file = file;
-  File? _file;
+  HostPreferences({required File file}) : _file = file;
+  final File _file;
   Map<String, dynamic> _values = {};
   Future<void>? _loading;
 
@@ -53,12 +50,9 @@ class HostPreferences {
   });
 
   Future<void> _read() async {
-    final file = _file ??= File(
-      p.join((await getApplicationSupportDirectory()).path, 'preferences.json'),
-    );
     String text;
     try {
-      text = await file.readAsString();
+      text = await _file.readAsString();
     } on FileSystemException catch (error) {
       if (error.osError?.errorCode == 2 ||
           (Platform.isWindows && error.osError?.errorCode == 3)) {
@@ -95,12 +89,11 @@ class HostPreferences {
       'device': credentials.device,
       'password': credentials.password,
     };
-    final file = _file!;
-    await file.parent.create(recursive: true);
+    await _file.parent.create(recursive: true);
     // Replace only after the complete new pair has been flushed to disk.
-    final temporary = File('${file.path}.tmp');
+    final temporary = File('${_file.path}.tmp');
     await temporary.writeAsString(jsonEncode(values), flush: true);
-    await temporary.rename(file.path);
+    await temporary.rename(_file.path);
     _values = values;
   }
 }

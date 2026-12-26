@@ -1,191 +1,205 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:window_manager/window_manager.dart';
-import 'package:tray_manager/tray_manager.dart';
 
-import 'session/host_controller.dart';
-import 'session/cleanup.dart';
-import 'native/tray_menu.dart';
+import 'native/startup.dart';
+import 'protocol/quality.dart';
+import 'session/host_session.dart';
+import 'session/remote_session.dart';
 import 'ui/host_view.dart';
 
-Future<void> main() async {
-  WidgetsFlutterBinding.ensureInitialized();
-  await windowManager.ensureInitialized();
-  // Windows signals ready-to-show after the first Flutter frame. Waiting for
-  // it before runApp leaves a transparent native window indefinitely.
-  runApp(const WebDeskApp());
-  await windowManager.waitUntilReadyToShow(
-    const WindowOptions(
-      size: Size(860, 620),
-      minimumSize: Size(600, 460),
-      center: true,
-      title: 'WebDesk',
-      backgroundColor: background,
-    ),
-    () async {
-      await windowManager.show();
-      await windowManager.focus();
-    },
-  );
-}
+Future<void> main() => FlutterWorker(RemoteSession.new).run();
 
-class WebDeskApp extends StatelessWidget {
-  const WebDeskApp({super.key});
-  @override
-  Widget build(BuildContext context) => MaterialApp(
-    title: 'WebDesk',
-    debugShowCheckedModeBanner: false,
-    theme: hostTheme(),
-    home: const HostPage(),
-  );
-}
-
-class HostPage extends StatefulWidget {
-  const HostPage({super.key});
-  @override
-  State<HostPage> createState() => _HostPageState();
-}
-
-class _HostPageState extends State<HostPage> with WindowListener, TrayListener {
-  final host = HostController();
+/// The native window starts hidden, including on the first frame. An incoming
+/// session needs the plugins and message pump but no widget tree or focus.
+class FlutterWorker with WindowListener {
+  FlutterWorker(this.createSession, {this.startup = windowsStartup});
+  final SessionFactory createSession;
+  final StartupAction startup;
+  static const lifecycle = MethodChannel('webdesk/lifecycle');
+  final state = ValueNotifier<Map>({});
   final address = TextEditingController();
-  final trayMenu = TrayMenu(() => trayManager.popUpContextMenu());
-  bool trayReady = false;
-  String trayError = '';
-  bool quitting = false;
-  @override
-  void initState() {
-    super.initState();
+  final _navigator = GlobalKey<NavigatorState>();
+  late String _prefix;
+  int _showId = 0;
+  Future<void>? _window;
+  HostSession? _session;
+
+  void _reply(String op, [Map data = const {}]) {
+    // A native plugin diagnostic may have left a partial line on stdout.
+    stdout.add(utf8.encode('\n$_prefix${jsonEncode({'op': op, ...data})}\n'));
+  }
+
+  Future<void> run() async {
+    WidgetsFlutterBinding.ensureInitialized();
+    await windowManager.ensureInitialized();
     windowManager.addListener(this);
-    trayManager.addListener(this);
-    host.addListener(_changed);
-    unawaited(
-      host.load().then((_) {
-        if (mounted) address.text = host.server;
-      }),
-    );
-    unawaited(_tray().catchError(_trayFailed));
-  }
-
-  void _changed() {
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _tray() async {
     await windowManager.setPreventClose(true);
-    if (!mounted || quitting) return;
-    await trayManager.setIcon('assets/webdesk.ico');
-    if (!mounted || quitting) {
-      await trayManager.destroy();
-      return;
+    await for (final line
+        in stdin.transform(utf8.decoder).transform(const LineSplitter())) {
+      final message = jsonDecode(line) as Map;
+      final id = message['id'];
+      switch (message['op']) {
+        case 'init':
+          _prefix = message['prefix'] as String;
+          final directory = await getApplicationSupportDirectory();
+          _reply('ready', {
+            'preferences': p.join(directory.path, 'preferences.json'),
+          });
+        case 'state':
+          state.value = message;
+        case 'show':
+          _showId = id as int;
+          if (_window == null) {
+            address.text = message['address'] as String;
+            await (_window = _buildWindow());
+            final placement = message['placement'];
+            if (placement is List) {
+              await lifecycle.invokeMethod<void>(
+                'restorePlacement',
+                Int32List.fromList(placement.cast<int>()),
+              );
+            }
+          }
+          if (await windowManager.isMinimized()) await windowManager.restore();
+          await windowManager.show();
+          await windowManager.focus();
+          if (message['settings'] == true) _settings();
+        case 'awake':
+          await lifecycle.invokeMethod<void>('holdAwake', message['value']);
+        case 'start':
+          _start(message);
+        case 'signal':
+          final session = _session;
+          if (session != null && id == session.id) {
+            unawaited(
+              session
+                  .receive(message['data'] as Map)
+                  .catchError((Object error) => _error(session.id, error)),
+            );
+          }
+        case 'close':
+          if (_session?.id == id) await _close();
+        case 'exit':
+          await _close();
+          exit(0);
+      }
     }
-    await trayManager.setToolTip('WebDesk');
-    await trayManager.setContextMenu(
-      Menu(
-        items: [
-          MenuItem(key: 'show', label: '打开 WebDesk'),
-          MenuItem.separator(),
-          MenuItem(key: 'exit', label: '退出 WebDesk'),
-        ],
-      ),
-    );
-    if (mounted && !quitting) trayReady = true;
+    await _close();
+    exit(0);
   }
 
-  void _trayFailed(Object error) {
-    if (mounted && !quitting) {
-      setState(() => trayError = '托盘操作失败：$error');
+  void _error(String id, Object error) {
+    if (_session?.id == id) {
+      _reply('error', {'id': id, 'error': error.toString()});
+    }
+  }
+
+  void _settings() {
+    final navigator = _navigator.currentState;
+    if (navigator == null || navigator.canPop()) return;
+    unawaited(showHostSettings(navigator.overlay!.context, startup));
+  }
+
+  void _start(Map message) {
+    final id = message['id'] as String;
+    final session = _session = createSession(
+      id: id,
+      quality: Quality.fromMap(message['quality'] as Map),
+      signal: (type, data) =>
+          _reply('signal', {'id': id, 'type': type, 'data': data}),
+      onReady: () => _reply('connected', {'id': id}),
+      onError: (error) => _error(id, error),
+    );
+    unawaited(
+      session
+          .start(message['ice'] as List)
+          .then((_) {
+            if (_session == session) _reply('started', {'id': id});
+          })
+          .catchError((Object error) => _error(id, error)),
+    );
+  }
+
+  Future<void> _close() async {
+    final session = _session;
+    if (session == null) return;
+    _session = null;
+    try {
+      await session.close();
+      _reply('closed', {'id': session.id});
+    } catch (error) {
+      _reply('closed', {'id': session.id, 'error': error.toString()});
     }
   }
 
   @override
   void onWindowClose() {
-    // If tray initialization failed, keep a reachable window instead of
-    // hiding the only way the user can interact with the application.
-    if (!quitting && trayReady) {
-      unawaited(windowManager.hide().catchError(_trayFailed));
-    }
+    unawaited(_hide(_showId));
   }
 
-  @override
-  void onTrayIconMouseDown() {
-    unawaited(_show());
+  Future<void> _hide(int id) async {
+    final placement = await lifecycle.invokeMethod<Int32List>('placement');
+    if (_showId != id) return;
+    await windowManager.hide();
+    _reply('hidden', {
+      'id': id,
+      'address': address.text,
+      'placement': placement,
+    });
   }
 
-  @override
-  void onTrayIconRightMouseDown() {
-    if (trayReady && !quitting) {
-      unawaited(trayMenu.open().catchError(_trayFailed));
-    }
-  }
-
-  Future<void> _show() async {
-    if (quitting || !mounted) return;
-    try {
-      if (await windowManager.isMinimized()) await windowManager.restore();
-      await windowManager.show();
-      await windowManager.focus();
-    } catch (error) {
-      _trayFailed(error);
-    }
-  }
-
-  @override
-  void onTrayMenuItemClick(MenuItem item) {
-    if (item.key == 'show') unawaited(_show());
-    if (item.key == 'exit') unawaited(_quit());
-  }
-
-  Future<void> _quit() async {
-    if (quitting) return;
-    quitting = true;
-    trayMenu.dispose();
-    try {
-      await cleanup({
-        'remote session': host.disable,
-        'tray': trayManager.destroy,
-        'window': windowManager.destroy,
-      });
-    } catch (error) {
-      stderr.writeln(error);
-    } finally {
-      exit(0);
-    }
-  }
-
-  @override
-  void dispose() {
-    trayMenu.dispose();
-    windowManager.removeListener(this);
-    trayManager.removeListener(this);
-    host.removeListener(_changed);
-    host.dispose();
-    address.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) => HostView(
-    address: address,
-    enabled: host.enabled,
-    busy: host.busy,
-    connected: host.connected,
-    connectingBrowser: host.connectingBrowser,
-    device: host.device,
-    password: host.password,
-    error: [
-      host.error,
-      trayError,
-    ].where((value) => value.isNotEmpty).join('\n'),
-    onToggle: () => host.enabled ? host.disable() : host.enable(address.text),
-    onRegenerate: host.regenerate,
-    onCopy: () => Clipboard.setData(
-      ClipboardData(
-        text: 'WebDesk\n设备代码：${host.device}\n连接密码：${host.password}',
+  Future<void> _buildWindow() async {
+    // waitUntilReadyToShow requires a first frame.
+    runApp(
+      MaterialApp(
+        title: 'WebDesk',
+        navigatorKey: _navigator,
+        debugShowCheckedModeBanner: false,
+        theme: hostTheme(),
+        home: ValueListenableBuilder(
+          valueListenable: state,
+          builder: (context, data, _) => HostView(
+            address: address,
+            enabled: data['enabled'] as bool,
+            busy: data['busy'] as bool,
+            connected: data['connected'] as bool,
+            connectingBrowser: data['connecting'] as bool,
+            device: data['device'] as String,
+            password: data['password'] as String,
+            error: data['error'] as String,
+            onToggle: () => _reply(
+              data['enabled'] == true ? 'disable' : 'enable',
+              {'address': address.text},
+            ),
+            onRegenerate: () => _reply('regenerate'),
+            onSettings: _settings,
+            onCopy: () => Clipboard.setData(
+              ClipboardData(
+                text:
+                    'WebDesk\n设备代码：${data['device']}\n连接密码：${data['password']}',
+              ),
+            ),
+          ),
+        ),
       ),
-    ),
-  );
+    );
+    await windowManager.waitUntilReadyToShow(
+      const WindowOptions(
+        size: Size(860, 620),
+        minimumSize: Size(600, 460),
+        center: true,
+        title: 'WebDesk',
+        backgroundColor: background,
+      ),
+    );
+    await WidgetsBinding.instance.endOfFrame;
+  }
 }

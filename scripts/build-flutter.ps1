@@ -1,4 +1,4 @@
-param([switch]$Installer, [switch]$SkipPrepare)
+param([switch]$Installer, [switch]$SkipPrepare, [switch]$Candidate)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 if (-not $SkipPrepare) { & (Join-Path $PSScriptRoot 'prepare-flutter.ps1') }
@@ -30,12 +30,16 @@ try {
 } finally { Pop-Location }
 Push-Location $app
 try {
-  & $flutter analyze
+  # prepare-flutter resolves the lockfile before this stage. Keep the same
+  # package graph across analysis, tests and the final production build.
+  & $flutter analyze --no-pub
   if ($LASTEXITCODE -ne 0) { throw 'Flutter analysis failed' }
-  & $flutter test
+  & $flutter test --no-pub
   if ($LASTEXITCODE -ne 0) { throw 'Flutter tests failed' }
   & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\test-file-selection.ps1')
   if ($LASTEXITCODE -ne 0) { throw 'Flutter file selection integration failed' }
+  & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $root 'scripts\test-idle.ps1')
+  if ($LASTEXITCODE -ne 0) { throw 'Flutter standby and wake integration failed' }
   # CMake's install pass does not remove libraries from deleted plugins. Build
   # a fresh runner bundle so cached DLLs and old test assets cannot be shipped.
   $bundleRoot = [IO.Path]::GetFullPath((Join-Path $app 'build'))
@@ -54,10 +58,14 @@ try {
   }
   # Always specify the production entrypoint. Integration drivers cannot leak
   # into a release after a prior test build.
-  & $flutter build windows --release --target lib/main.dart
+  & $flutter build windows --release --no-pub --target lib/main.dart
   if ($LASTEXITCODE -ne 0) { throw 'Flutter build failed' }
 } finally { Pop-Location }
 $releaseRoot = Join-Path $root "flutter-release\$version"
+if ($Candidate) {
+  # Local performance builds must not overwrite the published installer.
+  $releaseRoot = Join-Path $root ("flutter-release\candidates\$version-" + [Guid]::NewGuid().ToString('N'))
+}
 $payload = Join-Path $releaseRoot ('payload-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Force $payload | Out-Null
 Copy-Item -Path (Join-Path $app 'build\windows\x64\runner\Release\*') -Destination $payload -Recurse
@@ -65,25 +73,27 @@ $audioBuild = Get-Content (Join-Path $root '.tools\webrtc-build\external-audio\b
 if ((Get-FileHash -LiteralPath (Join-Path $payload 'libwebrtc.dll') -Algorithm SHA256).Hash -ne $audioBuild.sha256) {
   throw 'Release payload did not contain the verified external-audio WebRTC library'
 }
-foreach ($required in @('WebDesk.exe','flutter_windows.dll','libwebrtc.dll','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','data\app.so')) {
+foreach ($required in @('WebDesk.exe','WebDeskHost.exe','WebDeskLogin.exe','flutter_windows.dll','libwebrtc.dll','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll','data\app.so')) {
   if (-not (Test-Path -LiteralPath (Join-Path $payload $required))) { throw "Missing release dependency: $required" }
 }
 & node (Join-Path $root 'scripts\exe-manifest.cjs') (Join-Path $payload 'WebDesk.exe')
 if ($LASTEXITCODE -ne 0) { throw 'Installed client requires the administrator manifest' }
+& node (Join-Path $root 'scripts\exe-manifest.cjs') (Join-Path $payload 'WebDeskLogin.exe') --as-invoker
+if ($LASTEXITCODE -ne 0) { throw 'Login tray must launch with ordinary user privileges' }
 New-Item -ItemType Directory -Force (Join-Path $payload 'native') | Out-Null
 Copy-Item -LiteralPath (Join-Path $root 'native\windows\bin\WebDeskNative.exe') -Destination (Join-Path $payload 'native')
 $notices = Join-Path $payload 'licenses'
 New-Item -ItemType Directory -Force $notices | Out-Null
 foreach ($source in @('LICENSE.txt','THIRD_PARTY_NOTICES.md')) { Copy-Item -LiteralPath (Join-Path $root $source) -Destination $notices }
 Copy-Item -LiteralPath (Join-Path $root 'third_party\flutter-webrtc\LICENSE') -Destination (Join-Path $notices 'flutter-webrtc.txt')
-Copy-Item -LiteralPath (Join-Path $root 'third_party\tray_manager\LICENSE') -Destination (Join-Path $notices 'tray-manager.txt')
 Copy-Item -LiteralPath (Join-Path $root 'third_party\flutter-webrtc\third_party\libwebrtc\LICENSE') -Destination (Join-Path $notices 'libwebrtc-wrapper.txt')
 Copy-Item -LiteralPath (Join-Path $root '.tools\flutter\LICENSE') -Destination (Join-Path $notices 'flutter.txt')
+Copy-Item -LiteralPath (Join-Path $root '.tools\flutter\bin\cache\dart-sdk\LICENSE') -Destination (Join-Path $notices 'dart.txt')
 Copy-Item -LiteralPath (Join-Path $root 'third_party\licenses') -Destination (Join-Path $notices 'native') -Recurse
 if ($Installer) {
   $compiler = Join-Path $root '.tools\inno\ISCC.exe'
   if (-not (Test-Path -LiteralPath $compiler)) { throw 'Install Inno Setup 6.7.3 in .tools\inno first (see native/flutter/dependencies.json).' }
-  & $compiler "/DPayloadDir=$payload" "/DAppVersion=$version" "/DAppBuildNumber=$buildNumber" (Join-Path $root 'build\inno\WebDesk.iss')
+  & $compiler "/O$releaseRoot" "/DPayloadDir=$payload" "/DAppVersion=$version" "/DAppBuildNumber=$buildNumber" (Join-Path $root 'build\inno\WebDesk.iss')
   if ($LASTEXITCODE -ne 0) { throw 'Inno Setup compilation failed' }
   $installerPath = Join-Path $releaseRoot "WebDesk-$version-win-x64.exe"
   $digest = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()

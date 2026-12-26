@@ -1,12 +1,28 @@
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
 #include <windows.h>
+#include <shellapi.h>
 
 #include "flutter_window.h"
 #include "utils.h"
 
+#ifdef WEBDESK_STANDBY
+int RunTray(HINSTANCE instance, bool settings);
+bool IsHostPipe();
+#endif
+
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
+#ifdef WEBDESK_STANDBY
+  if (wcscmp(command_line, L"--flutter-worker") != 0) {
+    int count = 0;
+    auto args = CommandLineToArgvW(GetCommandLineW(), &count);
+    const bool settings = args && count == 2 && wcscmp(args[1], L"--settings") == 0;
+    if (args) LocalFree(args);
+    return RunTray(instance, settings);
+  }
+  if (!IsHostPipe()) return EXIT_FAILURE;
+#else
 #ifdef WEBDESK_FILE_SELECTION_TEST
   HANDLE instance_mutex = CreateMutexW(nullptr, FALSE, L"Local\\WebDesk.Flutter.FileSelectionTest");
 #elif defined(WEBDESK_AUDIO_TEST)
@@ -35,6 +51,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   if (!::AttachConsole(ATTACH_PARENT_PROCESS) && ::IsDebuggerPresent()) {
     CreateAndAttachConsole();
   }
+#endif
 
   // Initialize COM, so that it is available for use in the library and/or
   // plugins.
@@ -44,6 +61,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // Skia keeps this small host UI economical while idle. Native desktop
   // capture and hardware encoding use their own rendering/device paths.
   project.set_impeller_switch(flutter::ImpellerSwitch::Disabled);
+  project.set_gpu_preference(flutter::GpuPreference::LowPowerPreference);
 
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();
@@ -65,6 +83,8 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
 
   ::CoUninitialize();
+#ifndef WEBDESK_STANDBY
   CloseHandle(instance_mutex);
+#endif
   return EXIT_SUCCESS;
 }

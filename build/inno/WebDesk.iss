@@ -51,6 +51,12 @@ LanguageDetectionMethod=none
 Name: "chinesesimp"; MessagesFile: "ChineseSimplified.isl"
 
 #ifndef InstallerPreview
+[InstallDelete]
+; Remove only the obsolete 0.6.2 tray plugin files on upgrade.
+Type: files; Name: "{app}\tray_manager_plugin.dll"
+Type: files; Name: "{app}\data\flutter_assets\assets\webdesk.ico"
+Type: files; Name: "{app}\licenses\tray-manager.txt"
+
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 

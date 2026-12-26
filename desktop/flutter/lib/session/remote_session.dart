@@ -8,6 +8,7 @@ import '../native/media_pipeline.dart';
 import '../protocol/input.dart';
 import '../protocol/quality.dart';
 import '../tools/tool_channel.dart';
+import 'host_session.dart';
 import 'peer_connection.dart';
 import 'cleanup.dart';
 import 'input_queue.dart';
@@ -27,7 +28,7 @@ class _PendingCandidate {
   final String? ufrag;
 }
 
-class RemoteSession {
+class RemoteSession implements HostSession {
   RemoteSession({
     required this.id,
     required this.quality,
@@ -38,6 +39,7 @@ class RemoteSession {
     this.desktopFactory,
     this.connectionFactory,
   });
+  @override
   final String id;
   Quality quality;
   final void Function(String, Map<String, dynamic>) signal;
@@ -92,6 +94,7 @@ class RemoteSession {
   String? _secureId;
   DateTime? _secureStarted;
 
+  @override
   Future<void> start(List<dynamic> ice) {
     if (_closed) return Future.error(StateError('会话已结束'));
     return _starting ??= _start(ice);
@@ -368,6 +371,7 @@ class RemoteSession {
     }
   }
 
+  @override
   Future<void> receive(Map data) {
     return _queueSignal(() => _receive(data));
   }
@@ -663,6 +667,7 @@ class RemoteSession {
     'stream ${stream.id}': stream.dispose,
   });
 
+  @override
   Future<void> close() {
     if (_closing != null) return _closing!;
     _closed = true;

@@ -17,8 +17,9 @@ execFileSync(
     '/warnaserror+',
     '/r:System.ServiceProcess.dll',
     '/r:System.Drawing.dll',
+    '/r:Microsoft.CSharp.dll',
     `/out:${path.join(output, 'WebDeskNative.exe')}`,
-    ...['Win32', 'Wire', 'Service', 'Worker', 'Relay'].map((name) =>
+    ...['Win32', 'Wire', 'Service', 'Worker', 'Relay', 'Startup'].map((name) =>
       path.join(root, `native/windows/${name}.cs`),
     ),
   ],

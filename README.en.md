@@ -25,6 +25,10 @@ WebDesk lets you remotely control Windows from the web. The browser controller u
 3. Open the same server address in a modern desktop browser on another computer, then enter the device code and connection password.
 4. When finished, stop remote control in the client or exit from the system tray.
 
+Open Settings from the gear in the upper-right corner or the tray menu. Start at sign-in is off by default and applies to the current Windows account. Enabling it starts just the tray icon. Turn off the tray-only option to open the main window at sign-in, which may prompt for Windows approval. Remote control still requires manual activation.
+
+For low-memory standby, enable remote control and close the window to the system tray. With no active session, WebDesk releases the Flutter and media process after about two seconds. While the PC is awake and online, an authenticated connection starts the media process without opening the window. Click the tray icon to reopen it. Minimizing keeps the taskbar window loaded.
+
 The client currently pre-fills the project's existing server address. [Self-hosting](docs/self-hosting.md) is recommended for long-term use. Do not publish connection passwords in issues or logs.
 
 Device codes and connection passwords are saved in the current Windows user's application data directory and reused across restarts. Use the regenerate button to the right of the copy/power buttons to replace both. Regeneration disconnects the current remote session and invalidates the previous credentials.

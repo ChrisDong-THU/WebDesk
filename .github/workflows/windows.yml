@@ -5,7 +5,6 @@ on:
     paths:
       - 'desktop/**'
       - 'native/**'
-      - 'third_party/tray_manager/**'
       - 'build/**'
       - 'scripts/build-flutter.ps1'
       - 'scripts/build-libwebrtc.ps1'
@@ -19,6 +18,10 @@ on:
       - 'scripts/test-desktop-capture.ps1'
       - 'scripts/test-native-media.ps1'
       - 'scripts/test-file-selection.ps1'
+      - 'scripts/test-idle.ps1'
+      - 'tests/fixtures/idle-server.mjs'
+      - 'tests/native-startup.cs'
+      - 'tests/native-startup.test.mjs'
       - 'tests/desktop-capture-regression.cc'
       - 'tests/desktop-capture-policy-regression.cc'
       - 'tests/desktop-capture.BUILD.gn'
@@ -35,7 +38,6 @@ on:
       - 'src/**'
       - 'desktop/**'
       - 'native/**'
-      - 'third_party/tray_manager/**'
       - 'shared/**'
       - 'server/**'
       - 'scripts/**'
@@ -62,6 +64,7 @@ jobs:
       - run: ./scripts/prepare-flutter.ps1 -SkipAudioBuild
       - run: ./scripts/test-flutter-task-runner.ps1
       - run: ./scripts/test-tray.ps1
+      - run: node --test tests/native-startup.test.mjs
       - run: ../../.tools/flutter/bin/flutter.bat analyze --no-pub
         working-directory: desktop/flutter
       - run: ../../.tools/flutter/bin/flutter.bat test --no-pub
@@ -85,10 +88,11 @@ jobs:
       # A DLL-only cache lacks the source/toolchain needed by those checks;
       # prepare the complete pinned build on each fresh installer runner.
       - run: ./scripts/setup-inno.ps1
+      - run: node --test tests/native-startup.test.mjs
       - run: npm run build:inno
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: native-media-${{ hashFiles('native/flutter/dependencies.json', 'native/flutter/libwebrtc-external-audio.patch', 'native/flutter/libwebrtc-desktop-capture.patch', 'scripts/build-libwebrtc.ps1') }}
+          name: native-media-${{ hashFiles('native/flutter/dependencies.json', 'native/flutter/libwebrtc-*.patch', 'scripts/build-libwebrtc.ps1', 'scripts/apply-patch-stack.ps1') }}
           path: .tools/webrtc-build/external-audio/*
           include-hidden-files: true
           if-no-files-found: error

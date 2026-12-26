@@ -111,7 +111,10 @@ namespace WebDesk.Native {
     static int Main(string[] args) {
       try {
         if(args.Length==2 && args[0]=="--install") Install(args[1]);
-        else if(args.Length==1 && args[0]=="--uninstall") Uninstall();
+        else if(args.Length==1 && args[0]=="--uninstall") {
+          try { Startup.Uninstall(); } finally { Uninstall(); }
+        }
+        else if(args.Length==2 && args[0]=="--startup") return Startup.Run(args[1]);
         else if(args.Length==1 && args[0]=="--ensure") Ensure();
         else if(args.Length==1 && args[0]=="--bridge") Relay.Run();
         else if(args.Length==2 && args[0]=="--service") ServiceBase.Run(new BrokerService(Encoding.Unicode.GetString(Convert.FromBase64String(args[1]))));

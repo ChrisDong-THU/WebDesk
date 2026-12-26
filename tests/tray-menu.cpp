@@ -55,7 +55,11 @@ int main(int argc, char**) {
   for (int iteration = 0; iteration < (baseline ? 1 : 4); ++iteration) {
     select_command = iteration == 3;
     timed_out = active_owner = false;
-    SetForegroundWindow(outside);
+    if (!SetForegroundWindow(outside)) {
+      std::cerr << "The Windows session did not grant foreground activation to the test window.\n";
+      failed = 3;
+      break;
+    }
     SetTimer(owner, 1, 80, nullptr);
     SetTimer(owner, 2, 1000, nullptr);
     const UINT command = baseline

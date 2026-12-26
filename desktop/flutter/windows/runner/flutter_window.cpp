@@ -43,6 +43,30 @@ bool FlutterWindow::OnCreate() {
           ES_CONTINUOUS |
           (*enabled ? ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED : 0));
       result->Success();
+    } else if (call.method_name() == "placement") {
+      WINDOWPLACEMENT placement{sizeof(WINDOWPLACEMENT)};
+      if (!GetWindowPlacement(GetHandle(), &placement)) {
+        result->Success();
+        return;
+      }
+      const RECT& r = placement.rcNormalPosition;
+      const bool maximized = placement.showCmd == SW_SHOWMAXIMIZED ||
+                             (placement.flags & WPF_RESTORETOMAXIMIZED);
+      result->Success(flutter::EncodableValue(std::vector<int32_t>{
+          r.left, r.top, r.right, r.bottom, maximized ? 1 : 0}));
+    } else if (call.method_name() == "restorePlacement") {
+      const auto values = call.arguments()
+                              ? std::get_if<std::vector<int32_t>>(call.arguments())
+                              : nullptr;
+      if (values && values->size() == 5) {
+        WINDOWPLACEMENT placement{sizeof(WINDOWPLACEMENT)};
+        placement.rcNormalPosition = {(*values)[0], (*values)[1],
+                                      (*values)[2], (*values)[3]};
+        placement.showCmd = (*values)[4] ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+        // Windows brings an off-screen placement back onto a live display.
+        SetWindowPlacement(GetHandle(), &placement);
+      }
+      result->Success();
     } else if (call.method_name() == "selectFile" ||
                call.method_name() == "cancelFileSelection") {
       const auto token = call.arguments()
@@ -92,12 +116,14 @@ bool FlutterWindow::OnCreate() {
   });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
+#ifndef WEBDESK_STANDBY
   flutter_controller_->engine()->SetNextFrameCallback([&]() { this->Show(); });
 
   // Flutter can complete the first frame before the "show window" callback is
   // registered. The following call ensures a frame is pending to ensure the
   // window is shown. It is a no-op if the first frame hasn't completed yet.
   flutter_controller_->ForceRedraw();
+#endif
 
   return true;
 }

@@ -3,6 +3,10 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 
+import '../native/startup.dart';
+
+part 'settings_dialog.dart';
+
 // Shared visual values from the 0.4.x host's src/style.css.
 const accent = Color(0xffb2ecd7);
 const background = Color(0xff101416);
@@ -41,6 +45,7 @@ class HostView extends StatefulWidget {
     required this.onToggle,
     required this.onCopy,
     required this.onRegenerate,
+    required this.onSettings,
   });
   final TextEditingController address;
   final bool enabled, busy, connected, connectingBrowser;
@@ -48,6 +53,7 @@ class HostView extends StatefulWidget {
   final VoidCallback onToggle;
   final Future<void> Function() onCopy;
   final VoidCallback onRegenerate;
+  final VoidCallback onSettings;
 
   @override
   State<HostView> createState() => _HostViewState();
@@ -138,6 +144,16 @@ class _HostViewState extends State<HostView> {
                           fontSize: 11,
                           color: Color(0xff778580),
                         ),
+                      ),
+                      const SizedBox(width: 14),
+                      IconButton(
+                        tooltip: '设置',
+                        onPressed: widget.onSettings,
+                        style: IconButton.styleFrom(
+                          foregroundColor: const Color(0xffa2b4ae),
+                          hoverColor: const Color(0x14b2ecd7),
+                        ),
+                        icon: const _LineIcon('settings', size: 20),
                       ),
                     ],
                   ),
@@ -615,6 +631,10 @@ class _LineIcon extends StatelessWidget {
   final double size;
   final Color? color;
   static const paths = {
+    'settings':
+        'M9.5 3.5 10 2h4l.5 1.5.6 1.3 1.8.9 2.5-.5 2 3.5-1.8 2v2.6l1.8 2-2 3.5-2.5-.5-1.8.9-.6 1.3L14 22h-4l-.5-1.5-.6-1.3-1.8-.9-2.5.5-2-3.5 1.8-2v-2.6l-1.8-2 2-3.5 2.5.5 1.8-.9.6-1.3ZM15.4 12a3.4 3.4 0 1 1-6.8 0 3.4 3.4 0 0 1 6.8 0Z',
+    'close': 'M6 6l12 12M18 6 6 18',
+    'tray': 'M4 4h16v12H4zM3 20h18M9 12h6',
     'power': 'M12 2v10M6.5 5a9 9 0 1 0 11 0',
     'copy': 'M9 9h11v11H9V9ZM5 15H3V3h12v2',
     'check': 'm5 12 4 4L19 6',

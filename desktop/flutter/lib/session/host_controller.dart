@@ -1,44 +1,50 @@
 import 'dart:async';
 
-import 'package:flutter/foundation.dart';
-import 'package:flutter/services.dart';
 import 'package:socket_io_client/socket_io_client.dart' as io;
 
-import '../native/desktop_bridge.dart';
 import '../protocol/quality.dart';
 import '../protocol/version.dart';
 import 'host_preferences.dart';
-import 'remote_session.dart';
+import 'host_session.dart';
 
 enum HostPhase { disabled, enabling, listening, stopping, disposed }
 
-class HostController extends ChangeNotifier {
-  static const lifecycle = MethodChannel('webdesk/lifecycle');
+/// Registration and session ownership outlive any particular Flutter window.
+class HostController {
   bool _suspended = false, _disposed = false;
   final void Function(String)? diagnostic;
   final HostPreferences _preferences;
   final Future<void> Function() _ensureDesktop;
+  final Future<void> Function(bool) _holdAwake;
+  final SessionFactory _createSession;
+  void Function()? onChanged;
   bool _regenerating = false, _persist = true;
   HostController({
     this.diagnostic,
-    HostPreferences? preferences,
-    Future<void> Function()? ensureDesktop,
-  }) : _preferences = preferences ?? HostPreferences(),
-       _ensureDesktop = ensureDesktop ?? DesktopBridge.ensure {
-    lifecycle.setMethodCallHandler((call) async {
-      if (call.method == 'suspend') {
-        _suspended = true;
-        _retry?.cancel();
-        final socket = _socket;
-        final ending = _end(true);
-        socket?.disconnect();
-        await ending;
-      } else if (call.method == 'resume') {
-        _suspended = false;
-        if (enabled) _socket?.connect();
-      }
-    });
+    required HostPreferences preferences,
+    required Future<void> Function() ensureDesktop,
+    required Future<void> Function(bool) holdAwake,
+    required SessionFactory createSession,
+  }) : _preferences = preferences,
+       _ensureDesktop = ensureDesktop,
+       _holdAwake = holdAwake,
+       _createSession = createSession;
+
+  Future<void> suspend() async {
+    if (_suspended || _disposed) return;
+    _suspended = true;
+    _cancelRegistration();
+    final ending = _end(true);
+    _socket?.disconnect();
+    await ending;
   }
+
+  void resume() {
+    if (!_suspended || _disposed) return;
+    _suspended = false;
+    if (enabled) _socket?.connect();
+  }
+
   String server = 'https://120.55.241.162',
       device = '',
       password = '',
@@ -52,9 +58,16 @@ class HostController extends ChangeNotifier {
   Future<void>? _stopping;
   Future<void> _cleanup = Future.value();
   io.Socket? _socket;
-  RemoteSession? _session;
+  HostSession? _session;
   int _generation = 0;
   Timer? _retry;
+  int _registration = 0;
+  void _cancelRegistration() {
+    _registration++;
+    _retry?.cancel();
+    _retry = null;
+  }
+
   Future<void> _signals = Future.value();
   final _pending = <Map>[];
   bool _starting = false;
@@ -74,7 +87,7 @@ class HostController extends ChangeNotifier {
     } catch (cause) {
       error = '无法读取本机连接信息：$cause';
     }
-    if (!_disposed) notifyListeners();
+    if (!_disposed) onChanged?.call();
   }
 
   Future<void> enable(String value, {bool persist = true}) async {
@@ -82,7 +95,7 @@ class HostController extends ChangeNotifier {
     _phase = HostPhase.enabling;
     busy = true;
     error = '';
-    notifyListeners();
+    onChanged?.call();
     final generation = ++_generation;
     try {
       final uri = Uri.parse(value.trim());
@@ -114,7 +127,7 @@ class HostController extends ChangeNotifier {
         _phase = HostPhase.disabled;
         busy = false;
         error = cause.toString();
-        notifyListeners();
+        onChanged?.call();
       }
     }
   }
@@ -137,14 +150,24 @@ class HostController extends ChangeNotifier {
       if (generation == _generation) {
         busy = false;
         error = '无法连接服务器，正在重试';
-        notifyListeners();
+        onChanged?.call();
       }
     });
-    socket.onDisconnect((_) {
+    socket.onDisconnect((reason) {
       if (generation != _generation) return;
-      unawaited(_end(false));
+      _cancelRegistration();
+      if (_suspended) return;
+      // Socket.IO only retries transport failures automatically. An explicit
+      // namespace disconnect also needs to recover while the user is listening.
+      if (reason == 'io server disconnect') {
+        _retry = Timer(const Duration(seconds: 5), () {
+          if (generation == _generation && enabled && !_suspended) {
+            socket.connect();
+          }
+        });
+      }
       error = '正在恢复设备连接…';
-      notifyListeners();
+      unawaited(_end(false));
     });
     socket.on('session-start', (data) {
       if (generation == _generation && enabled) {
@@ -166,8 +189,8 @@ class HostController extends ChangeNotifier {
       }
       _receive(Map.from(data as Map));
     });
-    socket.connect();
-    notifyListeners();
+    if (!_suspended) socket.connect();
+    onChanged?.call();
   }
 
   Future<void> regenerate() async {
@@ -175,7 +198,7 @@ class HostController extends ChangeNotifier {
     _regenerating = true;
     busy = true;
     error = '';
-    notifyListeners();
+    onChanged?.call();
     var generation = _generation;
     final wasEnabled = enabled;
     try {
@@ -206,64 +229,73 @@ class HostController extends ChangeNotifier {
       }
     } finally {
       _regenerating = false;
-      if (!_disposed) notifyListeners();
+      if (!_disposed) onChanged?.call();
     }
   }
 
   void _register(io.Socket socket, int generation) {
-    if (_suspended || !enabled || generation != _generation) return;
-    _retry?.cancel();
-    bool answered = false;
-    _retry = Timer(const Duration(seconds: 8), () {
-      if (generation == _generation && !answered) {
-        busy = false;
-        error = '正在恢复设备注册…';
-        notifyListeners();
-        socket.disconnect();
-        socket.connect();
-      }
-    });
-    socket.emitWithAck(
-      'register-host',
-      {
-        'deviceId': device,
-        'password': password,
-        'protocolVersion': sessionProtocolVersion,
-      },
-      ack: (result) {
-        if (generation != _generation) return;
-        answered = true;
-        _retry?.cancel();
-        if (result is! Map ||
-            result['code'] == 'PROTOCOL_MISMATCH' ||
-            (result['error'] == null &&
-                result['protocolVersion'] != sessionProtocolVersion)) {
-          unawaited(
-            disable().then((_) {
-              if (_disposed) return;
-              error = '客户端与服务端版本不一致，请同步更新';
-              notifyListeners();
-            }),
-          );
-          return;
-        }
-        busy = false;
-        error = result['error'] != null ? result['error'].toString() : '';
-        if (error.isNotEmpty) {
-          _retry = Timer(
-            const Duration(seconds: 5),
-            () => _register(socket, generation),
-          );
-        }
-        notifyListeners();
-      },
-    );
+    if (_suspended ||
+        !enabled ||
+        !socket.connected ||
+        generation != _generation) {
+      return;
+    }
+    _cancelRegistration();
+    final attempt = _registration;
+    // The socket's own timeout also removes unanswered ACK callbacks.
+    socket
+        .timeout(8000)
+        .emitWithAck(
+          'register-host',
+          {
+            'deviceId': device,
+            'password': password,
+            'protocolVersion': sessionProtocolVersion,
+          },
+          ack: (failure, [result]) {
+            if (generation != _generation ||
+                attempt != _registration ||
+                _suspended) {
+              return;
+            }
+            if (failure != null) {
+              busy = false;
+              error = '正在恢复设备注册…';
+              onChanged?.call();
+              socket.disconnect();
+              socket.connect();
+              return;
+            }
+            if (result is! Map ||
+                result['code'] == 'PROTOCOL_MISMATCH' ||
+                (result['error'] == null &&
+                    result['protocolVersion'] != sessionProtocolVersion)) {
+              unawaited(
+                disable().then((_) {
+                  if (_disposed) return;
+                  error = '客户端与服务端版本不一致，请同步更新';
+                  onChanged?.call();
+                }),
+              );
+              return;
+            }
+            busy = false;
+            error = result['error'] != null ? result['error'].toString() : '';
+            if (error.isNotEmpty) {
+              _retry = Timer(
+                const Duration(seconds: 5),
+                () => _register(socket, generation),
+              );
+            }
+            onChanged?.call();
+          },
+        );
   }
 
   Future<void> _start(Map data) async {
     if (_session != null || !enabled || _suspended) return;
-    late final RemoteSession session;
-    session = RemoteSession(
+    late final HostSession session;
+    session = _createSession(
       diagnostic: diagnostic,
       id: data['sessionId'] as String,
       quality: Quality.fromMap(data['quality'] as Map),
@@ -284,10 +316,10 @@ class HostController extends ChangeNotifier {
       onReady: () {
         if (_session == session) {
           connected = true;
-          unawaited(lifecycle.invokeMethod('holdAwake', true));
+          unawaited(_holdAwake(true));
           busy = false;
           _socket?.emit('session-ready', {'sessionId': session.id});
-          notifyListeners();
+          onChanged?.call();
         }
       },
       onError: (cause) {
@@ -302,7 +334,7 @@ class HostController extends ChangeNotifier {
     _starting = true;
     busy = true;
     error = '';
-    notifyListeners();
+    onChanged?.call();
     try {
       // A new server session can arrive before the previous media teardown
       // finishes. Keep its signaling queued, but never overlap native owners.
@@ -349,11 +381,11 @@ class HostController extends ChangeNotifier {
     _starting = false;
     connected = false;
     busy = false;
-    if (!_disposed) notifyListeners();
+    if (!_disposed) onChanged?.call();
     _cleanup = _cleanup
         .then((_) async {
           try {
-            await lifecycle.invokeMethod('holdAwake', false);
+            await _holdAwake(false);
           } finally {
             await session?.close();
           }
@@ -362,7 +394,7 @@ class HostController extends ChangeNotifier {
           diagnostic?.call('session cleanup: $cause');
           if (!_disposed && generation == _generation) {
             error = '会话清理失败：$cause';
-            notifyListeners();
+            onChanged?.call();
           }
         });
     return _cleanup;
@@ -373,7 +405,7 @@ class HostController extends ChangeNotifier {
     if (_phase == HostPhase.stopping) return _stopping ?? _cleanup;
     ++_generation;
     _phase = HostPhase.stopping;
-    _retry?.cancel();
+    _cancelRegistration();
     // Detach before the first await. Only this operation owns this socket.
     final socket = _socket;
     _socket = null;
@@ -387,21 +419,19 @@ class HostController extends ChangeNotifier {
         if (!_disposed) {
           _phase = HostPhase.disabled;
           busy = false;
-          notifyListeners();
+          onChanged?.call();
         }
       }
     }();
   }
 
-  @override
   void dispose() {
     _disposed = true;
     ++_generation;
     _phase = HostPhase.disposed;
-    lifecycle.setMethodCallHandler(null);
-    _retry?.cancel();
+    _cancelRegistration();
     _socket?.dispose();
     unawaited(_end(false));
-    super.dispose();
+    onChanged = null;
   }
 }
