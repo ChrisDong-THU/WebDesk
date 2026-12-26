@@ -103,8 +103,14 @@
       // Permit congestion control to settle before interval measurements.
       await sleep(scenario.warmupMs ?? 6000);
       ctx.drawImage(video, 0, 0, 320, 200);
-      if (ctx.getImageData(140, 30, 1, 1).data[0] < 220 || ctx.getImageData(20, 30, 1, 1).data[0] < 220)
-        throw Error('Test pattern occluded or dimmed; reject these measurements');
+      const white = ctx.getImageData(140, 30, 1, 1).data;
+      if (white[0] < 220) throw Error('Test pattern too dim');
+      for (const [i, mask] of [4, 2, 1, 7, 0, 3, 5, 6].entries()) {
+        const pixel = ctx.getImageData(i * 40 + 20, 30, 1, 1).data;
+        for (let c = 0; c < 3; c++)
+          if (Math.abs(pixel[c] - (mask & (4 >> c) ? 255 : 0)) > 35)
+            throw Error('Test pattern occluded or color mismatch');
+      }
       ready = true;
       video.requestVideoFrameCallback(readFrame);
       for (let second = 0; second < (scenario.sampleSeconds ?? 12); second++) {
@@ -115,7 +121,7 @@
         }
         const reports = await pc.getStats();
         const sender = await bridge.host('/stats');
-        samples.push({ at: performance.now(), receiver: [...reports.values()], sender });
+        samples.push({ at: performance.now(), unixMs: Date.now(), receiver: [...reports.values()], sender });
         await sleep(1000);
       }
       ready = false;

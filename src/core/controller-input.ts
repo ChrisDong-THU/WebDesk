@@ -32,7 +32,7 @@ export function bindControllerInput(options: {
   const keyboard = createKeyboardInput(send);
   const wheel = createWheelNormalizer();
   const position = (event: PointerSample) => {
-    const rect = options.video()?.getBoundingClientRect();
+    const rect = event.bounds ?? options.video()?.getBoundingClientRect();
     if (
       !rect ||
       rect.width <= 0 ||

@@ -1,4 +1,4 @@
-param([int]$Jobs = 4)
+param([int]$Jobs = 4, [switch]$ReuseCheckout)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $spec = (Get-Content (Join-Path $root 'native\flutter\dependencies.json') -Raw | ConvertFrom-Json).libwebrtc.sourceBuild
@@ -6,7 +6,7 @@ $buildRoot = Join-Path $root '.tools\webrtc-build'
 $artifact = Join-Path $buildRoot 'external-audio'
 $patch = Join-Path $root 'native\flutter\libwebrtc-external-audio.patch'
 $capturePatch = Join-Path $root 'native\flutter\libwebrtc-desktop-capture.patch'
-$mediaPatches = @('libwebrtc-hardware-video.patch', 'libwebrtc-capture-policy.patch', 'libwebrtc-desktop-gpu-capture.patch', 'libwebrtc-nvenc-video.patch') | ForEach-Object { Join-Path $root "native\flutter\$_" }
+$mediaPatches = @('libwebrtc-hardware-video.patch', 'libwebrtc-capture-policy.patch', 'libwebrtc-desktop-gpu-capture.patch', 'libwebrtc-nvenc-video.patch', 'libwebrtc-frame-processing.patch') | ForEach-Object { Join-Path $root "native\flutter\$_" }
 $recipe = @{
   wrapper = $spec.wrapperCommit
   engine = $spec.engineCommit
@@ -36,6 +36,7 @@ function Invoke-WebRtcGit([string[]]$Arguments) {
 }
 function Checkout([string]$Url, [string]$Commit, [string]$Directory) {
   if (-not (Test-Path -LiteralPath (Join-Path $Directory '.git'))) {
+    if ($ReuseCheckout) { throw "Missing cached checkout: $Directory" }
     New-Item -ItemType Directory -Force $Directory | Out-Null
     Invoke-WebRtcGit @('init', $Directory)
     Invoke-WebRtcGit @('-C', $Directory, 'remote', 'add', 'origin', $Url)
@@ -88,16 +89,27 @@ $env:LIBPATH = $null
 $env:PATH = "$depot;$env:PATH"
 Push-Location $buildRoot
 try {
-  & (Join-Path $depot 'gclient.bat') sync --no-history --shallow --nohooks --jobs=8
-  if ($LASTEXITCODE -ne 0) { throw 'WebRTC dependency sync failed' }
+  if ($ReuseCheckout) {
+    foreach ($key in @('wrapper', 'engine', 'depotTools')) {
+      if ($record.recipe.$key -ne $recipe[$key]) { throw 'Reuse requires a previous build at the same source revisions' }
+    }
+    $python = Get-ChildItem (Join-Path $buildRoot 'vpython\store') -Filter python3.exe -Recurse |
+      Where-Object { $_.FullName -match 'python_venv-.*Scripts' } | Select-Object -First 1 -ExpandProperty FullName
+    if (-not $python) { throw 'Missing cached WebRTC Python environment' }
+  } else {
+    & (Join-Path $depot 'gclient.bat') sync --no-history --shallow --nohooks --jobs=8
+    if ($LASTEXITCODE -ne 0) { throw 'WebRTC dependency sync failed' }
+  }
   foreach ($name in @('custom_audio_source_m150.patch', 'add_libwebrtc_build_target.patch', 'allow_176k4_192k_shared_mode_formats.patch')) {
     ApplyPatch $engine (Join-Path $wrapper "patches\$name")
   }
   ApplyPatchStack $wrapper (@($patch, $capturePatch) + $mediaPatches)
-  & (Join-Path $depot 'gclient.bat') runhooks
-  if ($LASTEXITCODE -ne 0) { throw 'WebRTC toolchain setup failed' }
-  $python = & (Join-Path $depot 'vpython3.bat') -vpython-spec (Join-Path $engine '.vpython3') -c 'import sys; print(sys.executable)'
-  if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $python)) { throw 'WebRTC Python setup failed' }
+  if (-not $ReuseCheckout) {
+    & (Join-Path $depot 'gclient.bat') runhooks
+    if ($LASTEXITCODE -ne 0) { throw 'WebRTC toolchain setup failed' }
+    $python = & (Join-Path $depot 'vpython3.bat') -vpython-spec (Join-Path $engine '.vpython3') -c 'import sys; print(sys.executable)'
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $python)) { throw 'WebRTC Python setup failed' }
+  }
   $env:PATH = "$(Split-Path $python);$env:PATH"
   # The shallow build-tools checkout may lack a Change-Id commit and produce
   # timestamp 0. Use the pinned engine commit for valid, reproducible PE dates.

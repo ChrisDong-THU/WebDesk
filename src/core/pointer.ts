@@ -1,7 +1,7 @@
 export type PointerSample = Pick<
   MouseEvent,
   'target' | 'button' | 'buttons' | 'clientX' | 'clientY' | 'shiftKey' | 'ctrlKey' | 'altKey' | 'metaKey'
->;
+> & { bounds?: DOMRectReadOnly };
 
 /** Own a drag until its matching release, even outside the video element. */
 export function bindPointerInput(options: {
@@ -15,19 +15,22 @@ export function bindPointerInput(options: {
   cancel: () => void;
   congested?: () => boolean;
 }) {
-  const pressed = new Set<number>();
+  let pressed = 0;
   const masks = [1, 4, 2]; // MouseEvent.button order: left, middle, right.
-  let pending: PointerSample | undefined;
+  let pending: MouseEvent | undefined;
+  let pendingVideo: HTMLVideoElement | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const clear = () => {
     clearTimeout(timer);
     timer = undefined;
     pending = undefined;
+    pendingVideo = undefined;
   };
   const flush = () => {
     const event = pending;
+    const video = pendingVideo;
     clear();
-    if (event && options.active()) options.move(event);
+    if (event && video && options.active() && video === options.video()) options.move(relative(event, video));
   };
   const schedule = () => {
     if (timer !== undefined) return;
@@ -54,11 +57,11 @@ export function bindPointerInput(options: {
     removers.push(() => target.removeEventListener(type, callback as EventListener, true));
   };
   const reset = () => {
-    pressed.clear();
+    pressed = 0;
     clear();
   };
   const cancel = () => {
-    const held = pressed.size > 0;
+    const held = pressed !== 0;
     reset();
     if (held) options.cancel();
   };
@@ -67,6 +70,7 @@ export function bindPointerInput(options: {
     // Keep the video origin when a drag event targets an element outside it.
     return {
       target: video,
+      bounds: rect,
       button: event.button,
       buttons: event.buttons,
       shiftKey: event.shiftKey,
@@ -85,24 +89,26 @@ export function bindPointerInput(options: {
     // Focusing must not scroll the page between reading the event's position
     // and converting it to video coordinates.
     video.focus({ preventScroll: true });
-    if (pressed.has(event.button)) return;
+    if (pressed & masks[event.button]) return;
     flush();
-    pressed.add(event.button);
+    pressed |= masks[event.button];
     options.down(relative(event, video));
   });
   bind(options.window, 'mousemove', (event: MouseEvent) => {
     const video = options.video();
     if (!options.active() || !video) return;
-    if ([...pressed].some((button) => !(event.buttons & masks[button]))) cancel();
-    if (pressed.size || event.target === video) {
-      pending = relative(event, video);
+    if ((event.buttons & pressed) !== pressed) cancel();
+    if (pressed || event.target === video) {
+      // Only the event that survives coalescing needs a layout read.
+      pending = event;
+      pendingVideo = video;
       schedule();
     }
   });
   bind(options.window, 'mouseup', (event: MouseEvent) => {
-    if (!pressed.has(event.button)) return;
+    if (!(pressed & masks[event.button])) return;
     flush();
-    pressed.delete(event.button);
+    pressed &= ~masks[event.button];
     const video = options.video();
     if (options.active() && video) options.up(relative(event, video));
   });

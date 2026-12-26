@@ -106,6 +106,7 @@ app
     });
     ipcMain.handle('network', () => network.metrics);
     ipcMain.handle('frame', (_e, name, url) => {
+      if (process.env.WEBDESK_MEDIA_SAVE_FRAMES === '0') return;
       if (!plan.some((s) => s.name === name) || !url.startsWith('data:image/png;base64,'))
         throw Error('Invalid frame');
       fs.writeFileSync(

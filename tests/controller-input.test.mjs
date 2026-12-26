@@ -109,6 +109,25 @@ function fixture(t) {
 }
 const edges = (sent) => sent.filter((data) => [2, 3, 4, 5, 7, 8, 9, 18, 19].includes(data.type));
 
+test('a burst reads layout once for the final move and once per button edge', (t) => {
+  const f = fixture(t);
+  let reads = 0;
+  const bounds = f.video.getBoundingClientRect;
+  f.video.getBoundingClientRect = () => {
+    reads++;
+    return bounds();
+  };
+  for (let i = 0; i < 1000; i++) f.fire(f.window, 'mousemove', { clientX: i });
+  assert.equal(reads, 0);
+  f.click();
+  assert.equal(reads, 3);
+  assert.deepEqual(f.sent[0], { type: 0, x: 1000, y: 400 });
+  assert.deepEqual(
+    f.sent.map((item) => item.type),
+    [0, 0, 2, 0, 4],
+  );
+});
+
 test('native browser double-click sequence sends exactly two press/release pairs', (t) => {
   const f = fixture(t);
   f.click();

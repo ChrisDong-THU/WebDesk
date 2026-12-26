@@ -1,0 +1,138 @@
+diff --git a/src/internal/desktop_capture_policy.h b/src/internal/desktop_capture_policy.h
+index 65bf84b..baeb112 100644
+--- a/src/internal/desktop_capture_policy.h
++++ b/src/internal/desktop_capture_policy.h
+@@ -3,6 +3,7 @@
+ 
+ #include <algorithm>
+ #include <cstdint>
++#include <numeric>
+ 
+ namespace libwebrtc {
+ namespace capture_policy {
+@@ -96,6 +97,13 @@ class Recovery {
+   bool degraded_ = false;
+ };
+ 
++// Keep the same scale ratio in every band. Odd source sizes and uncommon
++// ratios naturally fall back to a single pass. Fit guarantees an even output.
++inline int ScaleRows(int height, int output_height) {
++  const int step = output_height / std::gcd(height, output_height / 2);
++  return std::min(output_height, step * std::max(1, 64 / step));
++}
++
+ inline bool Fit(int width, int height, uint32_t max_width, uint32_t max_height,
+                 int* output_width, int* output_height) {
+   if (width < 2 || height < 2 || width > 32768 || height > 32768 ||
+diff --git a/src/internal/desktop_d3d11_capturer.h b/src/internal/desktop_d3d11_capturer.h
+index dac08a3..2dfd4cd 100644
+--- a/src/internal/desktop_d3d11_capturer.h
++++ b/src/internal/desktop_d3d11_capturer.h
+@@ -35,6 +35,20 @@ class Buffer : public webrtc::DesktopD3D11Buffer {
+   int height() const override { return height_; }
+   ID3D11Texture2D* texture() const override { return texture_.Get(); }
+   ID3D11Device* device() const { return device_.Get(); }
++  // Each output view belongs to the pooled texture and its processor
++  // enumerator. Rebuilds can share the pool but use another enumerator.
++  ID3D11VideoProcessorOutputView* OutputView(ID3D11VideoDevice* video,
++                                             ID3D11VideoProcessorEnumerator* enumerator) {
++    if (output_view_ && enumerator_.Get() == enumerator) return output_view_.Get();
++    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC desc{};
++    desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
++    ComPtr<ID3D11VideoProcessorOutputView> view;
++    if (FAILED(video->CreateVideoProcessorOutputView(texture_.Get(), enumerator, &desc, &view)))
++      return nullptr;
++    output_view_ = std::move(view);
++    enumerator_ = enumerator;
++    return output_view_.Get();
++  }
+   UINT subresource() const override { return 0; }
+   webrtc::scoped_refptr<webrtc::I420BufferInterface> ToI420() override {
+     std::lock_guard<std::mutex> lock(readback_mutex_);
+@@ -78,6 +92,8 @@ class Buffer : public webrtc::DesktopD3D11Buffer {
+   ComPtr<ID3D11DeviceContext> context_;
+   ComPtr<ID3D11Texture2D> texture_;
+   ComPtr<ID3D11Texture2D> staging_;
++  ComPtr<ID3D11VideoProcessorEnumerator> enumerator_;
++  ComPtr<ID3D11VideoProcessorOutputView> output_view_;
+   const int width_, height_;
+   std::shared_ptr<ReadbackPool> readback_pool_;
+   std::mutex readback_mutex_;
+@@ -165,16 +181,12 @@ class Converter {
+     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC input_desc{};
+     input_desc.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+     ComPtr<ID3D11VideoProcessorInputView> input_view;
+-    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC output_desc{};
+-    output_desc.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+-    ComPtr<ID3D11VideoProcessorOutputView> output_view;
+-    if (FAILED(video_device_->CreateVideoProcessorInputView(input, enumerator_.Get(),
+-            &input_desc, &input_view)) ||
+-        FAILED(video_device_->CreateVideoProcessorOutputView((*available)->texture(),
+-            enumerator_.Get(), &output_desc, &output_view))) return nullptr;
++    auto* output_view = (*available)->OutputView(video_device_.Get(), enumerator_.Get());
++    if (!output_view || FAILED(video_device_->CreateVideoProcessorInputView(input,
++            enumerator_.Get(), &input_desc, &input_view))) return nullptr;
+     D3D11_VIDEO_PROCESSOR_STREAM stream{};
+     stream.Enable = TRUE; stream.pInputSurface = input_view.Get();
+-    if (FAILED(video_context_->VideoProcessorBlt(processor_.Get(), output_view.Get(),
++    if (FAILED(video_context_->VideoProcessorBlt(processor_.Get(), output_view,
+                                                0, 1, &stream))) return nullptr;
+     return *available;
+   }
+diff --git a/src/rtc_desktop_capturer_impl.cc b/src/rtc_desktop_capturer_impl.cc
+index 545eb03..b1f31d2 100644
+--- a/src/rtc_desktop_capturer_impl.cc
++++ b/src/rtc_desktop_capturer_impl.cc
+@@ -198,7 +198,9 @@ bool RTCDesktopCapturerImpl::BuildCapturer(Backend backend) {
+   }
+ #endif
+   options_ = webrtc::DesktopCaptureOptions::CreateDefault();
+-  options_.set_detect_updated_region(true);
++  // This path always delivers a complete image. A second pixel comparison
++  // pass and a retained reference to the previous desktop are unnecessary.
++  options_.set_detect_updated_region(type_ != kScreen || show_cursor_);
+ #ifdef WEBRTC_WIN
+   options_.set_allow_directx_capturer(type_ == kScreen && backend != Backend::kGdi);
+ #if defined(RTC_ENABLE_WIN_WGC)
+@@ -350,20 +352,29 @@ void RTCDesktopCapturerImpl::OnCaptureResult(
+   if (!buffer) { RecordDrop(); return; }
+   const uint8_t* pixels = frame->data() + static_cast<std::ptrdiff_t>(y_) * frame->stride() +
+                           static_cast<std::ptrdiff_t>(x_) * 4;
+-  int stride = frame->stride();
+-  if (output_width != width || output_height != height) {
+-    // Downsample BGRA first: avoid converting every 4K input pixel into three
+-    // I420 planes only to discard most of them in VideoAdapter afterwards.
+-    scaled_argb_.resize(static_cast<size_t>(output_width) * output_height * 4);
+-    if (libyuv::ARGBScale(pixels, stride, width, height, scaled_argb_.data(),
+-          output_width * 4, output_width, output_height, libyuv::kFilterBilinear) != 0) {
+-      RecordDrop(); return;
++  const bool scale = output_width != width || output_height != height;
++  const int rows = scale ? capture_policy::ScaleRows(height, output_height) : output_height;
++  const int input_rows = rows * height / output_height;
++  if (scale) scaled_argb_.resize(static_cast<size_t>(output_width) * rows * 4);
++  // Scale then convert while the intermediate BGRA rows are still hot.
++  // Bands cover integral source rows and complete I420 chroma pairs.
++  for (int y = 0; y < output_height; y += rows) {
++    const int lines = std::min(rows, output_height - y);
++    const auto* src = pixels + static_cast<std::ptrdiff_t>(y / rows) * input_rows * frame->stride();
++    int stride = frame->stride();
++    if (scale) {
++      if (libyuv::ARGBScale(src, stride, width, lines * height / output_height,
++            scaled_argb_.data(), output_width * 4, output_width, lines,
++            libyuv::kFilterBilinear) != 0) { RecordDrop(); return; }
++      src = scaled_argb_.data();
++      stride = output_width * 4;
+     }
+-    pixels = scaled_argb_.data(); stride = output_width * 4;
++    if (libyuv::ARGBToI420(src, stride,
++          buffer->MutableDataY() + y * buffer->StrideY(), buffer->StrideY(),
++          buffer->MutableDataU() + (y / 2) * buffer->StrideU(), buffer->StrideU(),
++          buffer->MutableDataV() + (y / 2) * buffer->StrideV(), buffer->StrideV(),
++          output_width, lines) != 0) { RecordDrop(); return; }
+   }
+-  if (libyuv::ARGBToI420(pixels, stride, buffer->MutableDataY(), buffer->StrideY(),
+-      buffer->MutableDataU(), buffer->StrideU(), buffer->MutableDataV(), buffer->StrideV(),
+-      output_width, output_height) != 0) { RecordDrop(); return; }
+   {
+     std::lock_guard<std::mutex> lock(health_mutex_);
+     ++health_.frames_delivered;

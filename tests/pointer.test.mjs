@@ -92,6 +92,19 @@ test('drag outside the picture keeps video coordinates and releases exactly once
     assert.equal(event.clientY, 20);
   }
 });
+test('a multi-button drag keeps ownership until the last button is released', (t) => {
+  const f = fixture(t);
+  f.down();
+  f.area.emit('mousedown', { target: f.video, button: 2, buttons: 3, clientX: 40, clientY: 50 });
+  f.window.emit('mouseup', { button: 0, buttons: 2, clientX: 40, clientY: 50 });
+  f.window.emit('mousemove', { target: {}, buttons: 2, clientX: 120, clientY: 50 });
+  f.window.emit('mouseup', { button: 2, buttons: 0, clientX: 120, clientY: 50 });
+  assert.deepEqual(
+    f.sent.map(([type]) => type),
+    ['down', 'down', 'up', 'move', 'up'],
+  );
+  assert.equal(f.sent[3][1].clientX, 110);
+});
 test('cancellation, blur, focus loss and missing release reconcile held buttons', (t) => {
   const f = fixture(t);
   for (const [target, name] of [

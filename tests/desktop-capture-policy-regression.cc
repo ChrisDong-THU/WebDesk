@@ -13,6 +13,7 @@
 #include "src/internal/desktop_d3d11_capturer.h"
 #endif
 #include "modules/desktop_capture/desktop_capture_types.h"
+#include "third_party/libyuv/include/libyuv.h"
 
 namespace {
 int failures = 0;
@@ -37,6 +38,76 @@ class Frame final : public webrtc::DesktopFrame {
                      new uint8_t[(w * 4 + pad) * h], nullptr) {}
   ~Frame() override { delete[] data(); }
 };
+
+// Compare the production callback to one full-frame bilinear conversion,
+// including the chroma samples at every band boundary and the final short band.
+void TestScaleBands(int width, int height, int limit) {
+  auto capture = libwebrtc::scoped_refptr<Capture>(new libwebrtc::RefCountedObject<Capture>());
+  libwebrtc::RTCDesktopCapturer::CapturePolicy policy;
+  policy.max_height = limit;
+  Check(capture->SetCapturePolicy(policy), "configure_band_test");
+  Sink sink;
+  capture->AddOrUpdateSink(&sink, webrtc::VideoSinkWants());
+  auto frame = std::make_unique<Frame>(width, height, 16);
+  for (int y = 0; y < height; ++y) {
+    auto row = frame->data() + y * frame->stride();
+    for (int x = 0; x < width; ++x) {
+      row[4 * x] = (x + y * 17) & 255;
+      row[4 * x + 1] = (y & 1) ? 255 : 0;
+      row[4 * x + 2] = (x - y * 7) & 255;
+      row[4 * x + 3] = 255;
+    }
+    // Independent geometric reference for fractional vertical sampling.
+    std::memset(row, (y & 1) ? 255 : 0, 16);
+  }
+  int w = 0, h = 0;
+  libwebrtc::capture_policy::Fit(width, height, 0, limit, &w, &h);
+  std::vector<uint8_t> scaled(w * h * 4);
+  auto expected = webrtc::I420Buffer::Create(w, h);
+  Check(!libyuv::ARGBScale(frame->data(), frame->stride(), width, height,
+            scaled.data(), w * 4, w, h, libyuv::kFilterBilinear) &&
+        !libyuv::ARGBToI420(scaled.data(), w * 4,
+            expected->MutableDataY(), expected->StrideY(),
+            expected->MutableDataU(), expected->StrideU(),
+            expected->MutableDataV(), expected->StrideV(), w, h), "reference_conversion");
+  capture->OnCaptureResult(webrtc::DesktopCapturer::Result::SUCCESS, std::move(frame));
+  capture->RemoveSink(&sink);
+  if (sink.frames.size() != 1 || sink.frames[0].width() != w || sink.frames[0].height() != h) {
+    Check(false, "band_geometry");
+    return;
+  }
+  const auto actual = sink.frames[0].video_frame_buffer()->ToI420();
+  int delta = 0;
+  auto compare = [&](const uint8_t* a, const uint8_t* b, int size) {
+    for (int i = 0; i < size; ++i) delta = std::max(delta, std::abs(a[i] - b[i]));
+  };
+  compare(actual->DataY(), expected->DataY(), w * h);
+  compare(actual->DataU(), expected->DataU(), w * h / 4);
+  compare(actual->DataV(), expected->DataV(), w * h / 4);
+  std::printf("scale_%d_to_%d_max_delta=%d\n", height, h, delta);
+  // libyuv truncates its vertical step to 16.16. Restarting the step at
+  // exact row boundaries avoids accumulating up to (height * 65536 % h)
+  // fractional units of drift. One interpolation weight unit is 256 of them.
+  const int rows = libwebrtc::capture_policy::ScaleRows(height, h);
+  const int tolerance = rows == h ? 0 : ((height * 65536 % h) + 255) / 256;
+  Check(delta <= tolerance, "banded_luma_and_chroma_match_reference");
+  if (rows < h) {
+    int error = 0, reference_error = 0;
+    for (int y = 0; y < h; ++y) {
+      const double coordinate = (y + 0.5) * height / h - 0.5;
+      const int top = static_cast<int>(coordinate);
+      const double weight = coordinate - top;
+      const int luma = 16 + static_cast<int>(219 * ((top & 1) ? 1 - weight : weight) + 0.5);
+      error = std::max(error, std::abs(actual->DataY()[y * actual->StrideY()] - luma));
+      reference_error = std::max(reference_error,
+          std::abs(expected->DataY()[y * expected->StrideY()] - luma));
+    }
+    // Include the same SIMD interpolation and limited-range rounding as the
+    // full-frame converter. Restarting a band must not increase peak error.
+    std::printf("ideal_row_error=%d reference_error=%d\n", error, reference_error);
+    Check(error <= reference_error && error <= 3, "banded_scale_tracks_ideal_row_centers");
+  }
+}
 
 #ifdef WEBRTC_WIN
 class LiveSink final : public webrtc::VideoSinkInterface<webrtc::VideoFrame> {
@@ -261,6 +332,13 @@ void TestGpuConverter() {
 }
 
 int main() {
+  using libwebrtc::capture_policy::ScaleRows;
+  Check(ScaleRows(2000, 1080) == 54 && ScaleRows(2160, 1080) == 64 &&
+        ScaleRows(1081, 720) == 720, "bounded_scratch_and_coprime_fallback");
+  TestScaleBands(1920, 1080, 720);
+  TestScaleBands(3840, 2160, 1080);
+  TestScaleBands(1921, 1081, 720);
+  TestScaleBands(3200, 2000, 1080);
   using libwebrtc::capture_policy::Recovery;
   using libwebrtc::capture_policy::Fit;
   using libwebrtc::capture_policy::FrameRateGate;
